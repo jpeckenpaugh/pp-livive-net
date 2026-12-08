@@ -1,0 +1,7 @@
+{
+  "app": {
+    "name": "play-park",
+    "port": 4173,
+    "worldSize": 64
+  }
+}
