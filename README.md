@@ -98,6 +98,26 @@ config/      default runtime configuration
 .github/     CI workflow
 ```
 
+## Automation API
+
+`window.playPark` keeps every existing getter and adds `control`:
+
+```js
+window.playPark.control.getState(); // plain JSON snapshot + tour status
+window.playPark.control.startTour(); // walk to the nearest neighbour, greet
+                                     // them, open Tic-Tac-Toe, play a move
+window.playPark.control.stopTour();
+window.playPark.control.restart();
+```
+
+`playpark:event` carries `{ v: 1, type, label, ... }` (`turn`, `win`, `lose`,
+`score`, `state`, `step`) for tour steps, mini-game open/turn/finish events,
+and tour completion. Real keyboard or pointer input stops the tour.
+
+The tour needs an active, populated park (at least one neighbour). On a fresh
+zero-neighbour wizard park it emits `tour-blocked` with reason
+`no-neighbours` and stops without changing the world.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Character avatars use [DiceBear](https://www.dicebear.com/)

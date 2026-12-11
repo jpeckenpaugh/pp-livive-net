@@ -127,6 +127,7 @@ import {
 import { buildAbandonPrompt, dialogueForMeta } from './minigames/settlement.js';
 import { SpeechBubbles } from './ui/speech.js';
 import { BehaviorRuntime } from './behavior/runtime.js';
+import { createTourController } from './control-tour.js';
 import { CooldownStore } from './behavior/cooldowns.js';
 import {
   bridgeBehaviorEvents,
@@ -1448,6 +1449,49 @@ function hostHooks() {
       } else if (event.type === 'abandon') {
         stripReject = null;
         sounds.play('ui-click');
+      }
+      const live = host?.getState?.() || null;
+      if (event.type === 'open') {
+        dispatchPlayParkEvent({
+          type: 'step',
+          label: 'minigame-open',
+          gameId: live?.gameId || event.gameId || null,
+          title: live?.title || null
+        });
+      } else if (event.type === 'turn') {
+        dispatchPlayParkEvent({
+          type: 'turn',
+          label: 'minigame-turn',
+          gameId: live?.gameId || null,
+          turnSeat: live?.turnSeat ?? null,
+          instruction: live?.instruction || null
+        });
+      } else if (event.type === 'finish') {
+        const winner = event.winnerSeat;
+        const outcome = winner === null || winner === undefined
+          ? 'draw'
+          : Number(winner) === 0 ? 'win' : 'lose';
+        dispatchPlayParkEvent({
+          type: outcome === 'draw' ? 'score' : outcome,
+          label: 'minigame-finish',
+          outcome,
+          gameId: live?.gameId || null,
+          winnerSeat: winner ?? null,
+          score: event.score ?? null
+        });
+      } else if (event.type === 'reject') {
+        dispatchPlayParkEvent({
+          type: 'state',
+          label: 'minigame-reject',
+          gameId: live?.gameId || null,
+          reason: event.reason || null
+        });
+      } else if (event.type === 'abandon') {
+        dispatchPlayParkEvent({
+          type: 'state',
+          label: 'minigame-abandon',
+          gameId: live?.gameId || null
+        });
       }
       refreshGameStrip();
       if ($('debug-panel') && !$('debug-panel').hidden) panels?.updateDebugUI?.();
@@ -5189,6 +5233,299 @@ function boot() {
 
 boot();
 
+// ---------- Guided tour / control API ----------
+
+function dispatchPlayParkEvent(detail) {
+  if (typeof CustomEvent !== 'function' || typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
+    return;
+  }
+  try {
+    window.dispatchEvent(new CustomEvent('playpark:event', { detail: { v: 1, ...detail } }));
+  } catch {
+    // Listeners never break gameplay.
+  }
+}
+
+let tourPartner = null;
+
+function distanceToPlayer(npc) {
+  if (!game?.player || !npc) return Infinity;
+  return Math.abs(game.player.x - npc.x) + Math.abs(game.player.y - npc.y);
+}
+
+function nearestTourNpc() {
+  if (!Array.isArray(game?.npcs)) return null;
+  return [...game.npcs]
+    .filter((npc) => npc && Number.isFinite(npc.x) && Number.isFinite(npc.y))
+    .sort((a, b) => distanceToPlayer(a) - distanceToPlayer(b))[0] || null;
+}
+
+function walkableNeighbourTile(npc) {
+  if (!npc || !game?.terrain) return null;
+  const dirs = [
+    [1, 0], [-1, 0], [0, 1], [0, -1],
+    [1, 1], [-1, 1], [1, -1], [-1, -1]
+  ];
+  const blocked = new Set();
+  for (const other of [...(game.npcs || []), ...(game.companions || [])]) {
+    if (!other) continue;
+    blocked.add(`${other.x},${other.y}`);
+    if (other.moving) blocked.add(`${other.toX},${other.toY}`);
+  }
+  for (const key of game.locationBlockedTiles || []) blocked.add(key);
+  for (const key of game.homeBlockedTiles || []) blocked.add(key);
+  for (const key of host?.getBlockedTiles?.() || []) blocked.add(key);
+  for (const [dx, dy] of dirs) {
+    const tile = { x: npc.x + dx, y: npc.y + dy };
+    if (blocked.has(`${tile.x},${tile.y}`)) continue;
+    if (!isWalkable(game.terrain[tile.y]?.[tile.x])) continue;
+    return tile;
+  }
+  return null;
+}
+
+function buildPlayParkTourSteps() {
+  return [
+    {
+      label: 'find-neighbour',
+      run() {
+        if (!game?.player || !game?.terrain) {
+          dispatchPlayParkEvent({
+            type: 'state',
+            label: 'tour-blocked',
+            reason: 'no-active-park'
+          });
+          return false;
+        }
+        if ((!game.npcs || game.npcs.length === 0)
+          && currentLocationId !== 'park'
+          && isLocationEnabled('park')) {
+          travelTo('park');
+        }
+        if (!game.npcs || game.npcs.length === 0) {
+          dispatchPlayParkEvent({
+            type: 'state',
+            label: 'tour-blocked',
+            reason: 'no-neighbours'
+          });
+          return false;
+        }
+        panels?.closeAllPanels?.();
+        tourPartner = nearestTourNpc();
+        if (game.paused && !dialogue?.isOpen()) game.resumeFromDialogue?.();
+        dispatchPlayParkEvent({
+          type: 'state',
+          label: 'tour-neighbour',
+          neighbourId: tourPartner?.id ?? null,
+          neighbourName: tourPartner?.name ?? null,
+          distance: tourPartner ? distanceToPlayer(tourPartner) : null
+        });
+      }
+    },
+    {
+      label: 'walk-to-neighbour',
+      run() {
+        const npc = tourPartner || nearestTourNpc();
+        if (!npc) return false;
+        tourPartner = npc;
+        let path = [];
+        const target = walkableNeighbourTile(npc);
+        if (game.player && target) {
+          path = findPath(
+            game.terrain,
+            { x: game.player.x, y: game.player.y },
+            target,
+            new Set((game.npcs || []).map((other) => `${other.x},${other.y}`))
+          );
+        }
+        game.setInteractive?.(true);
+        if (path.length) {
+          game.player.path = path;
+          game.player.moving = false;
+          game.destination = { x: target.x, y: target.y, until: game.time + 1.4 };
+          game.heldKeys = [];
+        } else if (target && game.player) {
+          // Fallback: stand beside the neighbour so the scripted interaction
+          // still reads, without teleporting the whole park.
+          game.player.path = [];
+          game.player.moving = false;
+          game.player.x = target.x;
+          game.player.y = target.y;
+          game.player.toX = target.x;
+          game.player.toY = target.y;
+          game.destination = null;
+        }
+        dispatchPlayParkEvent({
+          type: 'step',
+          label: 'walked-to-neighbour',
+          neighbourId: npc.id ?? null,
+          pathLength: path.length
+        });
+      }
+    },
+    {
+      label: 'greet-neighbour',
+      run() {
+        const npc = tourPartner;
+        if (!npc) return false;
+        if (game.paused && !dialogue?.isOpen()) game.resumeFromDialogue?.();
+        if (!dialogue?.isOpen()) game.openDialogueWith(npc);
+        dispatchPlayParkEvent({
+          type: 'step',
+          label: 'greeted-neighbour',
+          neighbourId: npc.id ?? null,
+          neighbourName: npc.name ?? null
+        });
+      }
+    },
+    {
+      label: 'start-minigame',
+      run() {
+        const npc = tourPartner;
+        if (!npc) return false;
+        if (dialogue?.isOpen()) dialogue.close();
+        game.resumeFromDialogue?.();
+        if (host?.isOpen()) {
+          if (npcOwnsSession()) packUpNpcSession('tour');
+          else packUpGame();
+        }
+        onPlayGame('tic-tac-toe', npc);
+        const live = host?.getState?.() || null;
+        if (!live?.active) {
+          dispatchPlayParkEvent({
+            type: 'state',
+            label: 'tour-blocked',
+            reason: 'minigame-unavailable',
+            gameId: 'tic-tac-toe'
+          });
+          return false;
+        }
+        refreshMiniGameFlags();
+        dispatchPlayParkEvent({
+          type: 'state',
+          label: 'minigame-started',
+          gameId: live.gameId,
+          neighbourId: npc.id ?? null
+        });
+      }
+    },
+    {
+      label: 'wait-for-board',
+      run() {
+        // Let the two neighbours and any companions walk onto their seats
+        // before the first move is attempted.
+        const live = host?.getState?.() || null;
+        dispatchPlayParkEvent({
+          type: 'state',
+          label: 'waiting-for-board',
+          gameId: live?.gameId || null,
+          turnSeat: live?.turnSeat ?? null,
+          instruction: live?.instruction || null
+        });
+      },
+      delay: 1600
+    },
+    {
+      label: 'play-first-move',
+      run() {
+        const live = host?.getState?.() || null;
+        if (!live?.active) return false;
+        if (live.turnSeat === 0 && game?.player) {
+          const result = host.handleAction(game.player);
+          refreshMiniGameFlags();
+          dispatchPlayParkEvent({
+            type: 'turn',
+            label: 'tour-move',
+            gameId: live.gameId,
+            changed: Boolean(result?.changed)
+          });
+        }
+      }
+    },
+    {
+      label: 'board-status',
+      run() {
+        const live = host?.getState?.() || null;
+        dispatchPlayParkEvent({
+          type: 'score',
+          label: 'board-status',
+          gameId: live?.gameId || null,
+          turnSeat: live?.turnSeat ?? null,
+          outcome: live?.outcome || null
+        });
+      }
+    }
+  ];
+}
+
+function playParkTourCleanup(reason) {
+  if (reason === 'complete') return;
+  if (game?.player) {
+    game.player.path = [];
+    game.player.moving = false;
+    game.destination = null;
+  }
+}
+
+const tourController = createTourController({
+  steps: buildPlayParkTourSteps(),
+  intervalMs: 1100,
+  dispatch: dispatchPlayParkEvent,
+  onStop: playParkTourCleanup
+});
+
+function getPlayParkControlState() {
+  const player = game?.player || null;
+  const live = host?.getState?.() || null;
+  const nearest = nearestTourNpc();
+  return {
+    game: 'playpark',
+    version: 1,
+    tour: tourController.getState(),
+    state: {
+      location: currentLocationId,
+      entered,
+      player: player
+        ? { name: player.name || '', x: player.x, y: player.y, direction: player.direction }
+        : null,
+      interactive: Boolean(game?.interactive),
+      paused: Boolean(game?.paused),
+      neighbourCount: Array.isArray(game?.npcs) ? game.npcs.length : 0,
+      companionCount: Array.isArray(game?.companions) ? game.companions.length : 0,
+      nearestNeighbour: nearest
+        ? { id: nearest.id ?? null, name: nearest.name ?? '', distance: distanceToPlayer(nearest) }
+        : null,
+      tourPartner: tourPartner
+        ? { id: tourPartner.id ?? null, name: tourPartner.name ?? '' }
+        : null,
+      minigame: live
+    }
+  };
+}
+
+const playParkControl = {
+  getState() {
+    return JSON.parse(JSON.stringify(getPlayParkControlState()));
+  },
+  startTour() {
+    return tourController.start();
+  },
+  stopTour() {
+    return tourController.stop('api');
+  },
+  restart() {
+    tourController.stop('restart');
+    return tourController.start();
+  }
+};
+
+window.addEventListener('keydown', (event) => {
+  if (event.isTrusted && tourController.isActive()) tourController.stop('user-input');
+}, true);
+window.addEventListener('pointerdown', (event) => {
+  if (event.isTrusted && tourController.isActive()) tourController.stop('user-input');
+}, true);
+
 window.playPark = {
   get game() { return game; },
   get draft() { return draft; },
@@ -5204,6 +5541,7 @@ window.playPark = {
   get tttGame() { return host?.activeGameId === 'tic-tac-toe' ? host.session?.game?.legacy || null : null; },
   get checkersGame() { return host?.activeGameId === 'checkers' ? host.session?.game?.legacy || null : null; },
   get chessGame() { return host?.activeGameId === 'chess' ? host.session?.game?.legacy || null : null; },
+  get control() { return playParkControl; },
   getDebugState() {
     return {
       host: host?.getState?.() || null,
